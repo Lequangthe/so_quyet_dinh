@@ -110,6 +110,7 @@ object BackupManager {
                     JSONObject().apply {
                         put("id", person.id)
                         put("name", person.name)
+                        put("orderIndex", person.orderIndex)
                         put("createdAt", person.createdAt)
                         put("documents", docsArray)
                     }
@@ -178,12 +179,14 @@ object BackupManager {
                 } else {
                     mutableMapOf()
                 }
+                var nextPersonOrder = personDao.maxOrderIndex() + 1
 
                 for (i in 0 until personsArray.length()) {
                     val pObj = personsArray.getJSONObject(i)
                     val pName = pObj.optString("name", "").trim()
                     if (pName.isEmpty()) continue
                     val pCreatedAt = pObj.optLong("createdAt", System.currentTimeMillis())
+                    val pOrderIndex = pObj.optInt("orderIndex", nextPersonOrder)
 
                     val key = pName.lowercase(Locale.ROOT)
                     val existing = existingByName[key]
@@ -191,7 +194,8 @@ object BackupManager {
                     if (existing != null) {
                         targetPersonId = existing.id
                     } else {
-                        val newPerson = Person(name = pName, createdAt = pCreatedAt)
+                        val assignedOrder = if (mode == ImportMode.REPLACE) pOrderIndex else nextPersonOrder++
+                        val newPerson = Person(name = pName, orderIndex = assignedOrder, createdAt = pCreatedAt)
                         targetPersonId = personDao.insert(newPerson)
                         existingByName[key] = newPerson.copy(id = targetPersonId)
                         importedPersons++

@@ -10,11 +10,14 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface PersonDao {
 
-    @Query("SELECT * FROM persons ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT * FROM persons ORDER BY orderIndex ASC, createdAt ASC, id ASC")
     fun observeAll(): Flow<List<Person>>
 
-    @Query("SELECT * FROM persons ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT * FROM persons ORDER BY orderIndex ASC, createdAt ASC, id ASC")
     suspend fun getAll(): List<Person>
+
+    @Query("SELECT COALESCE(MAX(orderIndex), -1) FROM persons")
+    suspend fun maxOrderIndex(): Int
 
     @Query("SELECT * FROM persons WHERE id = :id")
     fun observeById(id: Long): Flow<Person?>

@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,12 +21,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
@@ -52,16 +55,21 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gv.soquyetdinh.backup.BackupManager
@@ -105,6 +113,19 @@ fun PersonsScreen(
     val filteredPersons = remember(persons, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) persons else persons.filter { it.name.lowercase().contains(q) }
+    }
+    val canDrag = searchQuery.isBlank()
+
+    val listState = rememberLazyListState()
+    val localPersons = remember { mutableStateListOf<Person>() }
+    var draggingPersonId by remember { mutableStateOf<Long?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(filteredPersons, draggingPersonId) {
+        if (draggingPersonId == null) {
+            localPersons.clear()
+            localPersons.addAll(filteredPersons)
+        }
     }
 
     val totalDocs = remember(persons, statsByPerson) {
@@ -200,6 +221,7 @@ fun PersonsScreen(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -246,7 +268,7 @@ fun PersonsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
-                    if (filteredPersons.isEmpty()) {
+                    if (localPersons.isEmpty()) {
                         item(key = "no_match") {
                             Text(
                                 text = "Không tìm thấy ngăn hồ sơ phù hợp.",
@@ -256,13 +278,54 @@ fun PersonsScreen(
                             )
                         }
                     } else {
-                        items(filteredPersons, key = { it.id }) { p ->
+                        items(localPersons, key = { it.id }) { p ->
+                            val isDragging = draggingPersonId == p.id
                             PersonRow(
                                 person = p,
                                 stats = statsByPerson[p.id],
+                                showDragHandle = canDrag,
+                                isDragging = isDragging,
+                                dragOffsetY = if (isDragging) dragOffsetY else 0f,
+                                modifier = if (isDragging) Modifier else Modifier.animateItem(),
                                 onOpen = { onOpenPerson(p.id) },
                                 onEdit = { editing = p },
-                                onDelete = { vm.deletePerson(p) }
+                                onDelete = { vm.deletePerson(p) },
+                                onDragStart = {
+                                    draggingPersonId = p.id
+                                    dragOffsetY = 0f
+                                },
+                                onDragDelta = { deltaY ->
+                                    dragOffsetY += deltaY
+                                    val visible = listState.layoutInfo.visibleItemsInfo
+                                    val currentItem = visible.firstOrNull { it.key == p.id } ?: return@PersonRow
+                                    val currentIdx = localPersons.indexOfFirst { it.id == p.id }
+                                    if (currentIdx < 0) return@PersonRow
+                                    val centerY = currentItem.offset + dragOffsetY + currentItem.size / 2f
+
+                                    if (dragOffsetY > 0f && currentIdx + 1 < localPersons.size) {
+                                        val nextPerson = localPersons[currentIdx + 1]
+                                        val nextItem = visible.firstOrNull { it.key == nextPerson.id }
+                                        if (nextItem != null && centerY > nextItem.offset + nextItem.size / 2f) {
+                                            localPersons[currentIdx] = nextPerson
+                                            localPersons[currentIdx + 1] = p
+                                            dragOffsetY -= (nextItem.offset - currentItem.offset)
+                                        }
+                                    } else if (dragOffsetY < 0f && currentIdx - 1 >= 0) {
+                                        val prevPerson = localPersons[currentIdx - 1]
+                                        val prevItem = visible.firstOrNull { it.key == prevPerson.id }
+                                        if (prevItem != null && centerY < prevItem.offset + prevItem.size / 2f) {
+                                            localPersons[currentIdx] = prevPerson
+                                            localPersons[currentIdx - 1] = p
+                                            dragOffsetY += (currentItem.offset - prevItem.offset)
+                                        }
+                                    }
+                                },
+                                onDragEnd = {
+                                    val orderedIds = localPersons.map { it.id }
+                                    draggingPersonId = null
+                                    dragOffsetY = 0f
+                                    vm.reorderPersons(orderedIds)
+                                }
                             )
                         }
                     }
@@ -335,9 +398,16 @@ fun PersonsScreen(
 private fun PersonRow(
     person: Person,
     stats: PersonDocStats?,
+    showDragHandle: Boolean,
+    isDragging: Boolean,
+    dragOffsetY: Float,
+    modifier: Modifier = Modifier,
     onOpen: () -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onDragStart: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragEnd: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
     val docs = stats?.docCount ?: 0
@@ -348,13 +418,56 @@ private fun PersonRow(
         onClick = onOpen,
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        shadowElevation = if (isDragging) 8.dp else 0.dp,
+        border = BorderStroke(
+            width = if (isDragging) 2.dp else 1.dp,
+            color = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .zIndex(if (isDragging) 1f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                if (isDragging) {
+                    scaleX = 1.02f
+                    scaleY = 1.02f
+                }
+            }
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            modifier = Modifier.padding(
+                start = if (showDragHandle) 8.dp else 14.dp,
+                end = 6.dp,
+                top = 12.dp,
+                bottom = 12.dp
+            ),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (showDragHandle) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .pointerInput(person.id) {
+                            detectDragGestures(
+                                onDragStart = { onDragStart() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onDragDelta(dragAmount.y)
+                                },
+                                onDragEnd = { onDragEnd() },
+                                onDragCancel = { onDragEnd() }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragIndicator,
+                        contentDescription = "Kéo để sắp xếp",
+                        tint = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            }
             Box(
                 modifier = Modifier
                     .size(44.dp)

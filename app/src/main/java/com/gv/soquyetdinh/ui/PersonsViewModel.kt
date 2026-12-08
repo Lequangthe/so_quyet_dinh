@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.gv.soquyetdinh.backup.BackupManager
 import com.gv.soquyetdinh.backup.ImportMode
 import com.gv.soquyetdinh.data.AppDatabase
@@ -42,7 +43,24 @@ class PersonsViewModel(application: Application) : AndroidViewModel(application)
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
-            db.personDao().insert(Person(name = trimmed))
+            val nextOrder = db.personDao().maxOrderIndex() + 1
+            db.personDao().insert(Person(name = trimmed, orderIndex = nextOrder))
+        }
+    }
+
+    fun reorderPersons(orderedIds: List<Long>) {
+        viewModelScope.launch {
+            db.withTransaction {
+                val dao = db.personDao()
+                val byId = dao.getAll().associateBy { it.id }
+                orderedIds.forEachIndexed { idx, id ->
+                    byId[id]?.let { person ->
+                        if (person.orderIndex != idx) {
+                            dao.update(person.copy(orderIndex = idx))
+                        }
+                    }
+                }
+            }
         }
     }
 

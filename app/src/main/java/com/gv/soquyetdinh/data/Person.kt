@@ -7,5 +7,6 @@ import androidx.room.PrimaryKey
 data class Person(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
+    val orderIndex: Int = 0,
     val createdAt: Long = System.currentTimeMillis()
 )

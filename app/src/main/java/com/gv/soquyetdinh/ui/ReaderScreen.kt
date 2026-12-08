@@ -10,6 +10,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -27,7 +28,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -122,7 +125,9 @@ fun ReaderScreen(
                     text = "Hồ sơ này chưa có quyết định nào.\nHãy thêm PDF trước khi xem theo trang liền nhau."
                 )
             } else {
+                val listState = rememberLazyListState()
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = 12.dp)
                 ) {
@@ -132,6 +137,7 @@ fun ReaderScreen(
                             page = page,
                             targetWidthPx = targetWidthPx,
                             zoom = zoomStates.getOrPut(page.globalPageNo) { PageZoom() },
+                            listState = listState,
                             onShare = { shareTarget = page }
                         )
                     }
@@ -172,6 +178,7 @@ private fun PageItem(
     page: ReaderPage,
     targetWidthPx: Int,
     zoom: PageZoom,
+    listState: LazyListState,
     onShare: (ReaderPage) -> Unit
 ) {
     val bitmap by produceState<Bitmap?>(
@@ -213,6 +220,7 @@ private fun PageItem(
                 modifier = Modifier.fillMaxWidth(),
                 aspect = bmp.width.toFloat() / bmp.height,
                 zoom = zoom,
+                listState = listState,
                 onTap = { onShare(page) }
             ) {
                 Image(
@@ -254,6 +262,7 @@ private fun ZoomableBox(
     modifier: Modifier = Modifier,
     aspect: Float,
     zoom: PageZoom,
+    listState: LazyListState,
     onTap: () -> Unit,
     content: @Composable BoxScope.() -> Unit
 ) {
@@ -279,17 +288,28 @@ private fun ZoomableBox(
                         translationX = zoom.panX.value
                         transformOrigin = TransformOrigin(0f, 0f)
                     }
-                    .pointerInput(Unit) {
+                    .pointerInput(baseWidthPx) {
                         detectTapGestures(
                             onTap = { onTap() },
-                            onDoubleTap = {
+                            onDoubleTap = { tapOffset ->
                                 settleJob?.cancel()
-                                if (zoom.scale > 1.01f) {
+                                val oldScale = zoom.scale
+                                if (oldScale > 1.01f) {
                                     zoom.reset()
+                                    scope.launch {
+                                        zoom.panX.snapTo(0f)
+                                        listState.dispatchRawDelta(tapOffset.y * (1f - oldScale))
+                                    }
                                 } else {
-                                    zoom.zoomTo(2.5f)
+                                    val newScale = 2.5f
+                                    val maxPan = baseWidthPx * (newScale - 1f)
+                                    val targetPanX = (tapOffset.x * (1f - newScale)).coerceIn(-maxPan, 0f)
+                                    zoom.zoomTo(newScale)
+                                    scope.launch {
+                                        zoom.panX.snapTo(targetPanX)
+                                        listState.dispatchRawDelta(tapOffset.y * (newScale - 1f))
+                                    }
                                 }
-                                scope.launch { zoom.panX.snapTo(0f) }
                             }
                         )
                     }
@@ -312,17 +332,31 @@ private fun ZoomableBox(
                                 }
                                 if (count >= 2) {
                                     event.changes.forEach { it.consume() }
+                                    val oldScale = zoom.scale
                                     val delZoom = event.calculateZoom()
-                                    if (abs(delZoom - 1f) > 0.01f) {
-                                        zoom.scale = (zoom.scale * delZoom).coerceIn(1f, 5f)
+                                    val newScale = if (abs(delZoom - 1f) > 0.005f) {
+                                        (oldScale * delZoom).coerceIn(1f, 5f)
+                                    } else {
+                                        oldScale
                                     }
-                                    val maxPan = baseWidthPx * (zoom.scale - 1f)
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    val pan = event.calculatePan()
+                                    val maxPan = baseWidthPx * (newScale - 1f)
                                     val over = maxPan * OVERSCROLL_FRACTION
+                                    val targetPanX = if (centroid != Offset.Unspecified) {
+                                        zoom.panX.value + centroid.x * (oldScale - newScale) + pan.x * oldScale
+                                    } else {
+                                        zoom.panX.value + pan.x * oldScale
+                                    }
+                                    zoom.scale = newScale
                                     scope.launch {
-                                        zoom.panX.snapTo(
-                                            (zoom.panX.value + event.calculatePan().x * zoom.scale)
-                                                .coerceIn(-maxPan - over, over)
-                                        )
+                                        zoom.panX.snapTo(targetPanX.coerceIn(-maxPan - over, over))
+                                        if (centroid != Offset.Unspecified) {
+                                            val deltaScrollY = centroid.y * (newScale - oldScale) - pan.y * oldScale
+                                            if (abs(deltaScrollY) > 0.5f) {
+                                                listState.dispatchRawDelta(deltaScrollY)
+                                            }
+                                        }
                                     }
                                     lockedAxis = 0
                                     totalX = 0f

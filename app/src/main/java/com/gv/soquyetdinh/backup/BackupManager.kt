@@ -27,8 +27,12 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 enum class ImportMode {
+    /** Gộp thêm: bỏ qua mục trùng hoàn toàn (tên + số trang + nội dung SHA-256). */
     MERGE,
-    REPLACE
+    /** Xóa sạch dữ liệu máy rồi khôi phục nguyên trạng từ gói. */
+    REPLACE,
+    /** Cùng ngăn + cùng tên mục: thay file PDF (nếu nội dung khác), mục mới thì thêm. */
+    UPDATE
 }
 
 data class BackupResult(
@@ -174,7 +178,7 @@ object BackupManager {
                     File(context.filesDir, "quyetdinh").deleteRecursively()
                 }
 
-                val existingByName = if (mode == ImportMode.MERGE) {
+                val existingByName = if (mode != ImportMode.REPLACE) {
                     personDao.getAll().associateBy { it.name.trim().lowercase(Locale.ROOT) }.toMutableMap()
                 } else {
                     mutableMapOf()
@@ -202,7 +206,17 @@ object BackupManager {
                     }
 
                     val existingDocs = docDao.getByPerson(targetPersonId)
-                    val existingSignatures = existingDocs.map { it.title to it.pageCount }.toMutableSet()
+                    val existingSignatures: MutableSet<Triple<String, Int, String>> = if (mode == ImportMode.MERGE) {
+                        existingDocs.mapNotNull { d ->
+                            val f = PdfRepo.docFile(context, targetPersonId, d.storedName)
+                            if (f.exists()) Triple(d.title, d.pageCount, PdfRepo.sha256(f)) else null
+                        }.toMutableSet()
+                    } else {
+                        mutableSetOf()
+                    }
+                    val existingByTitle = existingDocs
+                        .associateBy { PdfRepo.normalizeTitle(it.title) }
+                        .toMutableMap()
                     var nextOrder = docDao.maxOrderIndex(targetPersonId) + 1
 
                     val docsArray = pObj.optJSONArray("documents") ?: JSONArray()
@@ -214,12 +228,32 @@ object BackupManager {
                         val orderIndex = dObj.optInt("orderIndex", nextOrder)
                         val createdAt = dObj.optLong("createdAt", System.currentTimeMillis())
 
-                        if (mode == ImportMode.MERGE && (title to pageCount) in existingSignatures) {
-                            continue
-                        }
-
                         val srcPdf = resolveSafeChild(tempDir, relFile)
                         if (srcPdf == null || !srcPdf.exists()) continue
+
+                        val srcSha = if (mode == ImportMode.REPLACE) "" else PdfRepo.sha256(srcPdf)
+                        if (mode == ImportMode.MERGE && Triple(title, pageCount, srcSha) in existingSignatures) {
+                            continue
+                        }
+                        if (mode == ImportMode.UPDATE) {
+                            val ex = existingByTitle[PdfRepo.normalizeTitle(title)]
+                            if (ex != null) {
+                                val oldFile = PdfRepo.docFile(context, targetPersonId, ex.storedName)
+                                val oldSha = if (oldFile.exists()) PdfRepo.sha256(oldFile) else ""
+                                if (oldSha == srcSha) continue
+                                val newName = "doc_${UUID.randomUUID()}.pdf"
+                                val newFile = PdfRepo.docFile(context, targetPersonId, newName)
+                                srcPdf.inputStream().use { inp ->
+                                    newFile.outputStream().use { out -> inp.copyTo(out) }
+                                }
+                                val updated = ex.copy(storedName = newName, pageCount = pageCount)
+                                docDao.update(updated)
+                                oldFile.delete()
+                                existingByTitle[PdfRepo.normalizeTitle(title)] = updated
+                                importedDocs++
+                                continue
+                            }
+                        }
 
                         val storedName = "doc_${UUID.randomUUID()}.pdf"
                         val destPdf = PdfRepo.docFile(context, targetPersonId, storedName)
@@ -227,17 +261,17 @@ object BackupManager {
                             destPdf.outputStream().use { out -> inp.copyTo(out) }
                         }
 
-                        docDao.insert(
-                            SqdDocument(
-                                personId = targetPersonId,
-                                title = title,
-                                storedName = storedName,
-                                pageCount = pageCount,
-                                orderIndex = if (mode == ImportMode.REPLACE) orderIndex else nextOrder,
-                                createdAt = createdAt
-                            )
+                        val newDoc = SqdDocument(
+                            personId = targetPersonId,
+                            title = title,
+                            storedName = storedName,
+                            pageCount = pageCount,
+                            orderIndex = if (mode == ImportMode.REPLACE) orderIndex else nextOrder,
+                            createdAt = createdAt
                         )
-                        existingSignatures.add(title to pageCount)
+                        val newId = docDao.insert(newDoc)
+                        if (mode == ImportMode.MERGE) existingSignatures.add(Triple(title, pageCount, srcSha))
+                        existingByTitle[PdfRepo.normalizeTitle(title)] = newDoc.copy(id = newId)
                         nextOrder++
                         importedDocs++
                     }

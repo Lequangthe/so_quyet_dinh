@@ -34,6 +34,9 @@ interface DocumentDao {
     @Update
     suspend fun update(document: SqdDocument)
 
+    @Update
+    suspend fun updateAll(documents: List<SqdDocument>)
+
     @Delete
     suspend fun delete(document: SqdDocument)
 

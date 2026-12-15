@@ -11,6 +11,7 @@ import com.gv.soquyetdinh.data.AppDatabase
 import com.gv.soquyetdinh.data.Person
 import com.gv.soquyetdinh.data.PersonDocStats
 import com.gv.soquyetdinh.pdf.PdfRepo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class PersonsViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -120,10 +122,55 @@ class PersonsViewModel(application: Application) : AndroidViewModel(application)
             _busy.value = true
             try {
                 val res = BackupManager.importFromUri(getApplication(), db, srcUri, mode)
-                val actionLabel = if (mode == ImportMode.REPLACE) "Đã khôi phục" else "Đã nhập thêm"
+                val actionLabel = when (mode) { ImportMode.REPLACE -> "Đã khôi phục"; ImportMode.UPDATE -> "Đã cập nhật"; ImportMode.MERGE -> "Đã nhập thêm" }
                 _toasts.emit("$actionLabel ${res.personsCount} hồ sơ mới, ${res.docsCount} quyết định")
             } catch (e: Exception) {
                 _toasts.emit("Lỗi nhập dữ liệu: ${e.message ?: "Không xác định"}")
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun importSharedToPerson(personId: Long, uris: List<Uri>, onDone: (Long) -> Unit) {
+        if (_busy.value || uris.isEmpty()) return
+        viewModelScope.launch {
+            _busy.value = true
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    PdfRepo.importUris(getApplication(), db, personId, uris)
+                }
+                _toasts.emit(
+                    if (count > 0) "Đã lưu $count/${uris.size} tệp vào ngăn"
+                    else "Không đọc được tệp đã chia sẻ"
+                )
+                if (count > 0) onDone(personId)
+            } catch (e: Exception) {
+                _toasts.emit("Lỗi nhận tệp: ${e.message ?: "Không xác định"}")
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun createPersonAndImportShared(name: String, uris: List<Uri>, onDone: (Long) -> Unit) {
+        val trimmed = name.trim()
+        if (_busy.value || trimmed.isEmpty() || uris.isEmpty()) return
+        viewModelScope.launch {
+            _busy.value = true
+            try {
+                val nextOrder = db.personDao().maxOrderIndex() + 1
+                val newId = db.personDao().insert(Person(name = trimmed, orderIndex = nextOrder))
+                val count = withContext(Dispatchers.IO) {
+                    PdfRepo.importUris(getApplication(), db, newId, uris)
+                }
+                _toasts.emit(
+                    if (count > 0) "Đã tạo \"$trimmed\" và lưu $count/${uris.size} tệp"
+                    else "Đã tạo \"$trimmed\" nhưng không đọc được tệp"
+                )
+                onDone(newId)
+            } catch (e: Exception) {
+                _toasts.emit("Lỗi nhận tệp: ${e.message ?: "Không xác định"}")
             } finally {
                 _busy.value = false
             }

@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -74,12 +77,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.gv.soquyetdinh.backup.BackupManager
 import com.gv.soquyetdinh.backup.ImportMode
+import com.gv.soquyetdinh.ai.AiPrefs
 import com.gv.soquyetdinh.data.Person
 import com.gv.soquyetdinh.data.PersonDocStats
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PersonsScreen(
+    sharedUris: List<Uri> = emptyList(),
+    onClearSharedUris: () -> Unit = {},
     onOpenPerson: (Long) -> Unit
 ) {
     val vm: PersonsViewModel = viewModel()
@@ -93,9 +99,11 @@ fun PersonsScreen(
     }
 
     var showAdd by remember { mutableStateOf(false) }
+    var showCreateForShare by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Person?>(null) }
     var topMenu by remember { mutableStateOf(false) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var aiOn by remember { mutableStateOf(AiPrefs.isEnabled(context)) }
     var searchQuery by remember { mutableStateOf("") }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -181,6 +189,20 @@ fun PersonsScreen(
                                 }
                             )
                             DropdownMenuItem(
+                                text = { Text(if (aiOn) "Chế độ AI/ADB: BẬT (chạm để tắt)" else "Chế độ AI/ADB: TẮT (chạm để bật 4 giờ)") },
+                                leadingIcon = { Icon(Icons.Filled.SmartToy, null) },
+                                onClick = {
+                                    topMenu = false
+                                    aiOn = !aiOn
+                                    AiPrefs.setEnabled(context, aiOn)
+                                    Toast.makeText(
+                                        context,
+                                        if (aiOn) "Đã bật Chế độ AI/ADB (tự tắt sau 4 giờ)" else "Đã tắt Chế độ AI/ADB",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Nhập dữ liệu (.zip)") },
                                 leadingIcon = { Icon(Icons.Filled.Download, null) },
                                 onClick = {
@@ -250,7 +272,14 @@ fun PersonsScreen(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
                             singleLine = true,
-                            placeholder = { Text("Tìm ngăn hồ sơ (Lương, Thâm niên...)") },
+                            placeholder = {
+                        Text(
+                            text = "Tìm ngăn hồ sơ",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        )
+                    },
                             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                             trailingIcon = {
                                 if (searchQuery.isNotEmpty()) {
@@ -360,36 +389,138 @@ fun PersonsScreen(
             onDismissRequest = { pendingImportUri = null },
             title = { Text("Chọn cách nhập dữ liệu") },
             text = {
-                Text(
-                    "• Gộp thêm: Giữ dữ liệu hiện có trên máy và bổ sung hồ sơ/quyết định mới từ file sao lưu.\n\n" +
-                        "• Thay thế toàn bộ: Xóa dữ liệu hiện tại trên máy và khôi phục nguyên trạng từ file sao lưu."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "• Gộp thêm: giữ dữ liệu hiện có, chỉ thêm mục chưa có (so cả nội dung file).\n" +
+                            "• Cập nhật: cùng ngăn + cùng tên mục thì thay file PDF; mục mới thì thêm.\n" +
+                            "• Thay thế toàn bộ: xóa dữ liệu trên máy rồi khôi phục nguyên trạng từ file sao lưu."
+                    )
+                    TextButton(onClick = {
                         pendingImportUri = null
                         vm.importBackupFromUri(uri, ImportMode.MERGE)
-                    }
-                ) {
-                    Text("Gộp thêm")
+                    }) { Text("Gộp thêm") }
+                    TextButton(onClick = {
+                        pendingImportUri = null
+                        vm.importBackupFromUri(uri, ImportMode.UPDATE)
+                    }) { Text("Cập nhật (thay file cùng tên)") }
+                    TextButton(onClick = {
+                        pendingImportUri = null
+                        vm.importBackupFromUri(uri, ImportMode.REPLACE)
+                    }) { Text("Thay thế toàn bộ", color = MaterialTheme.colorScheme.error) }
                 }
             },
+            confirmButton = {},
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = { pendingImportUri = null }) {
-                        Text("Hủy")
-                    }
-                    TextButton(
-                        onClick = {
-                            pendingImportUri = null
-                            vm.importBackupFromUri(uri, ImportMode.REPLACE)
+                TextButton(onClick = { pendingImportUri = null }) { Text("Hủy") }
+            }
+        )
+    }
+
+    if (sharedUris.isNotEmpty() && !showCreateForShare) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) onClearSharedUris() },
+            title = { Text("Lưu ${sharedUris.size} tệp vào ngăn nào?") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    persons.forEach { p ->
+                        val docs = statsByPerson[p.id]?.docCount ?: 0
+                        Surface(
+                            onClick = {
+                                vm.importSharedToPerson(p.id, sharedUris) { id ->
+                                    onClearSharedUris()
+                                    onOpenPerson(id)
+                                }
+                            },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = p.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "$docs",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
+                    }
+                    Surface(
+                        onClick = { showCreateForShare = true },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Thay thế toàn bộ", color = MaterialTheme.colorScheme.error)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "Tạo ngăn mới...",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
                     }
                 }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = onClearSharedUris,
+                    enabled = !busy
+                ) {
+                    Text("Huỷ")
+                }
             }
+        )
+    }
+
+    if (showCreateForShare && sharedUris.isNotEmpty()) {
+        NameDialog(
+            title = "Tạo ngăn mới để lưu",
+            initial = "",
+            confirmLabel = "Tạo & Lưu",
+            onConfirm = { newName ->
+                showCreateForShare = false
+                vm.createPersonAndImportShared(newName, sharedUris) { id ->
+                    onClearSharedUris()
+                    onOpenPerson(id)
+                }
+            },
+            onDismiss = { showCreateForShare = false }
         )
     }
 }

@@ -1,6 +1,8 @@
 package com.gv.soquyetdinh.ui.navigation
 
+import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -11,11 +13,23 @@ import com.gv.soquyetdinh.ui.PersonsScreen
 import com.gv.soquyetdinh.ui.ReaderScreen
 
 @Composable
-fun AppNavigation() {
+fun AppNavigation(
+    sharedUris: List<Uri> = emptyList(),
+    onClearSharedUris: () -> Unit = {}
+) {
     val navController = rememberNavController()
+
+    LaunchedEffect(sharedUris) {
+        if (sharedUris.isNotEmpty()) {
+            navController.popBackStack("persons", inclusive = false)
+        }
+    }
+
     NavHost(navController = navController, startDestination = "persons") {
         composable("persons") {
             PersonsScreen(
+                sharedUris = sharedUris,
+                onClearSharedUris = onClearSharedUris,
                 onOpenPerson = { id -> navController.navigate("person/$id") }
             )
         }

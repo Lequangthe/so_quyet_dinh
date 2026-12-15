@@ -15,22 +15,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pages
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -79,7 +86,9 @@ fun PersonDetailScreen(
     val vm: PersonDetailViewModel = viewModel()
     val person by vm.person.collectAsStateWithLifecycle()
     val documents by vm.documents.collectAsStateWithLifecycle()
+    val otherPersons by vm.otherPersons.collectAsStateWithLifecycle()
     val importing by vm.importing.collectAsStateWithLifecycle()
+    val conflict by vm.conflict.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     LaunchedEffect(vm) {
@@ -88,14 +97,24 @@ fun PersonDetailScreen(
 
     val pdfPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris -> vm.importUris(uris) }
+    ) { uris -> vm.requestImport(uris) }
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris -> vm.importUris(uris) }
+    ) { uris -> vm.requestImport(uris) }
+    var replacingDoc by remember { mutableStateOf<SqdDocument?>(null) }
+    val replacePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val target = replacingDoc
+        replacingDoc = null
+        if (uri != null && target != null) vm.replaceDoc(target, uri)
+    }
 
     var fabMenu by remember { mutableStateOf(false) }
+    var sortMenu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<SqdDocument?>(null) }
     var renamingDoc by remember { mutableStateOf<SqdDocument?>(null) }
+    var movingDoc by remember { mutableStateOf<SqdDocument?>(null) }
 
     val listState = rememberLazyListState()
     val localDocs = remember { mutableStateListOf<SqdDocument>() }
@@ -130,6 +149,31 @@ fun PersonDetailScreen(
                     )
                 },
                 actions = {
+                    if (localDocs.size > 1) {
+                        Box {
+                            IconButton(onClick = { sortMenu = true }) {
+                                Icon(Icons.Filled.SwapVert, contentDescription = "Sắp xếp")
+                            }
+                            DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Tên A → Z") },
+                                    onClick = { sortMenu = false; vm.sortDocs(DocSortMode.TITLE_ASC) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Tên Z → A") },
+                                    onClick = { sortMenu = false; vm.sortDocs(DocSortMode.TITLE_DESC) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Mới nhất trước") },
+                                    onClick = { sortMenu = false; vm.sortDocs(DocSortMode.NEWEST) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Cũ nhất trước") },
+                                    onClick = { sortMenu = false; vm.sortDocs(DocSortMode.OLDEST) }
+                                )
+                            }
+                        }
+                    }
                     FilledTonalButton(
                         onClick = { onOpenReader(vm.personId) },
                         enabled = localDocs.isNotEmpty(),
@@ -219,6 +263,13 @@ fun PersonDetailScreen(
                             modifier = if (isDragging) Modifier else Modifier.animateItem(),
                             onOpen = { onOpenDoc(vm.personId, doc.id) },
                             onRename = { renamingDoc = doc },
+                            onReplace = {
+                                replacingDoc = doc
+                                replacePicker.launch(arrayOf("application/pdf", "image/*"))
+                            },
+                            onMoveToPerson = { movingDoc = doc },
+                            onMoveUp = { vm.moveDocStep(doc.id, -1) },
+                            onMoveDown = { vm.moveDocStep(doc.id, 1) },
                             onShareOriginal = { vm.shareOriginal(doc) },
                             onRequestDelete = { confirmDelete = doc },
                             onDragStart = {
@@ -277,6 +328,29 @@ fun PersonDetailScreen(
         )
     }
 
+    conflict?.let { c ->
+        AlertDialog(
+            onDismissRequest = { vm.cancelConflict() },
+            title = { Text("Có ${c.dupDocs.size} file trùng tên") },
+            text = {
+                Text(
+                    c.dupDocs.values.joinToString("\n") { "• ${it.title}" } +
+                        "\n\nThay thế: giữ nguyên tên và vị trí, chỉ đổi nội dung PDF.\n" +
+                        "Giữ cả hai: thêm thành mục mới (sẽ có 2 mục cùng tên)."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.resolveConflict(replace = true) }) { Text("Thay thế") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { vm.cancelConflict() }) { Text("Hủy") }
+                    TextButton(onClick = { vm.resolveConflict(replace = false) }) { Text("Giữ cả hai") }
+                }
+            }
+        )
+    }
+
     confirmDelete?.let { doc ->
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
@@ -292,6 +366,43 @@ fun PersonDetailScreen(
             }
         )
     }
+
+    movingDoc?.let { doc ->
+        AlertDialog(
+            onDismissRequest = { movingDoc = null },
+            title = { Text("Chuyển sang ngăn khác") },
+            text = {
+                if (otherPersons.isEmpty()) {
+                    Text("Chưa có ngăn nào khác để chuyển.")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                        items(otherPersons, key = { it.id }) { target ->
+                            Surface(
+                                onClick = {
+                                    vm.moveDocToPerson(doc, target)
+                                    movingDoc = null
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = target.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { movingDoc = null }) { Text("Đóng") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -303,6 +414,10 @@ private fun DocumentRow(
     modifier: Modifier = Modifier,
     onOpen: () -> Unit,
     onRename: () -> Unit,
+    onReplace: () -> Unit,
+    onMoveToPerson: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
     onShareOriginal: () -> Unit,
     onRequestDelete: () -> Unit,
     onDragStart: () -> Unit,
@@ -396,6 +511,26 @@ private fun DocumentRow(
                         text = { Text("Đổi tên") },
                         leadingIcon = { Icon(Icons.Filled.Edit, null) },
                         onClick = { menu = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Thay thế PDF") },
+                        leadingIcon = { Icon(Icons.Filled.SwapHoriz, null) },
+                        onClick = { menu = false; onReplace() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Chuyển sang ngăn khác") },
+                        leadingIcon = { Icon(Icons.Filled.FolderOpen, null) },
+                        onClick = { menu = false; onMoveToPerson() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Đưa lên trên") },
+                        leadingIcon = { Icon(Icons.Filled.ArrowUpward, null) },
+                        onClick = { menu = false; onMoveUp() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Đưa xuống dưới") },
+                        leadingIcon = { Icon(Icons.Filled.ArrowDownward, null) },
+                        onClick = { menu = false; onMoveDown() }
                     )
                     DropdownMenuItem(
                         text = { Text("Chia sẻ bản gốc PDF") },

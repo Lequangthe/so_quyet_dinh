@@ -151,6 +151,99 @@ object PdfRepo {
         return imported
     }
 
+    // ---- API dùng chung cho UI "Thay thế PDF" và AI/ADB ----
+
+    fun normalizeTitle(s: String): String =
+        java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFC)
+            .trim().replace(Regex("\\s+"), " ").lowercase(java.util.Locale.ROOT)
+
+    fun titleOf(context: Context, uri: Uri): String {
+        val name = queryDisplayName(context, uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: ""
+        return cleanTitle(name).ifBlank { "Quyết định" }
+    }
+
+    fun sha256(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { ins ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Chép nguồn vào file tạm trong thư mục ngăn, kiểm tra là PDF (hoặc ảnh -> PDF). */
+    private fun stage(dir: File, openInput: () -> java.io.InputStream?): Pair<File, Int> {
+        val tmp = File(dir, "tmp_${System.nanoTime()}.pdf")
+        try {
+            val input = openInput() ?: throw IOException("Không mở được nguồn file")
+            input.use { ins -> tmp.outputStream().use { out -> ins.copyTo(out) } }
+            var pages = pageCount(tmp.path)
+            if (pages <= 0) {
+                if (convertImageToPdf(tmp, tmp)) {
+                    pages = pageCount(tmp.path).coerceAtLeast(1)
+                } else {
+                    throw IOException("File không phải PDF hoặc ảnh hợp lệ")
+                }
+            }
+            return tmp to pages
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    /** Thay nội dung PDF của một mục, giữ nguyên id/tên/thứ tự. Gọi trong luồng IO. */
+    suspend fun replaceDocument(
+        context: Context,
+        db: AppDatabase,
+        doc: SqdDocument,
+        openInput: () -> java.io.InputStream?
+    ): SqdDocument {
+        val dir = personDir(context, doc.personId)
+        val (tmp, pages) = stage(dir, openInput)
+        val storedName = "doc_${UUID.randomUUID()}.pdf"
+        if (!tmp.renameTo(File(dir, storedName))) {
+            tmp.delete()
+            throw IOException("Không lưu được file PDF")
+        }
+        val updated = doc.copy(storedName = storedName, pageCount = pages)
+        db.documentDao().update(updated)
+        File(dir, doc.storedName).delete()
+        return updated
+    }
+
+    /** Thêm một mục mới vào cuối ngăn với tên chỉ định. Gọi trong luồng IO. */
+    suspend fun addDocument(
+        context: Context,
+        db: AppDatabase,
+        personId: Long,
+        title: String,
+        openInput: () -> java.io.InputStream?
+    ): SqdDocument {
+        val dir = personDir(context, personId)
+        val dao = db.documentDao()
+        val (tmp, pages) = stage(dir, openInput)
+        val storedName = "doc_${UUID.randomUUID()}.pdf"
+        if (!tmp.renameTo(File(dir, storedName))) {
+            tmp.delete()
+            throw IOException("Không lưu được file PDF")
+        }
+        val doc = SqdDocument(
+            personId = personId,
+            title = title,
+            storedName = storedName,
+            pageCount = pages,
+            orderIndex = dao.maxOrderIndex(personId) + 1
+        )
+        return doc.copy(id = dao.insert(doc))
+    }
+
     private val IMAGE_EXTS = setOf(
         "pdf", "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif"
     )

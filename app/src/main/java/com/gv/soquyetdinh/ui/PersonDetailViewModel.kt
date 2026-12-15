@@ -16,10 +16,20 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
+
+enum class DocSortMode { TITLE_ASC, TITLE_DESC, NEWEST, OLDEST }
+
+/** Các file chọn nhập có tên trùng mục đã có trong ngăn. */
+data class ImportConflict(
+    val uris: List<Uri>,
+    val dupDocs: Map<Uri, SqdDocument>
+)
 
 class PersonDetailViewModel(
     application: Application,
@@ -41,6 +51,10 @@ class PersonDetailViewModel(
     val documents: StateFlow<List<SqdDocument>> = db.documentDao().observeByPerson(personId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val otherPersons: StateFlow<List<Person>> = db.personDao().observeAll()
+        .map { list -> list.filter { it.id != personId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     fun importUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -56,19 +70,127 @@ class PersonDetailViewModel(
         }
     }
 
+    private val _conflict = MutableStateFlow<ImportConflict?>(null)
+    val conflict: StateFlow<ImportConflict?> = _conflict
+
+    /** Nhập file: nếu có file trùng tên mục đã có thì hỏi Thay thế / Giữ cả hai. */
+    fun requestImport(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val dups = withContext(Dispatchers.IO) {
+                val byTitle = db.documentDao().getByPerson(personId)
+                    .associateBy { PdfRepo.normalizeTitle(it.title) }
+                uris.mapNotNull { u ->
+                    byTitle[PdfRepo.normalizeTitle(PdfRepo.titleOf(app, u))]?.let { u to it }
+                }.toMap()
+            }
+            if (dups.isEmpty()) importUris(uris) else _conflict.value = ImportConflict(uris, dups)
+        }
+    }
+
+    fun cancelConflict() {
+        _conflict.value = null
+    }
+
+    fun resolveConflict(replace: Boolean) {
+        val c = _conflict.value ?: return
+        _conflict.value = null
+        if (!replace) {
+            importUris(c.uris)
+            return
+        }
+        viewModelScope.launch {
+            _importing.value = true
+            try {
+                val app = getApplication<Application>()
+                var replaced = 0
+                var added = 0
+                withContext(Dispatchers.IO) {
+                    val rest = mutableListOf<Uri>()
+                    for (u in c.uris) {
+                        val d = c.dupDocs[u]
+                        if (d == null) {
+                            rest.add(u)
+                        } else {
+                            val ok = runCatching {
+                                PdfRepo.replaceDocument(app, db, d) { app.contentResolver.openInputStream(u) }
+                            }.isSuccess
+                            if (ok) replaced++
+                        }
+                    }
+                    if (rest.isNotEmpty()) added = PdfRepo.importUris(app, db, personId, rest)
+                }
+                _toasts.send("Đã thay thế $replaced, thêm mới $added quyết định")
+            } finally {
+                _importing.value = false
+            }
+        }
+    }
+
+    /** Thay PDF của một mục bằng file khác, giữ nguyên tên và vị trí. */
+    fun replaceDoc(doc: SqdDocument, uri: Uri) {
+        viewModelScope.launch {
+            _importing.value = true
+            try {
+                val app = getApplication<Application>()
+                withContext(Dispatchers.IO) {
+                    PdfRepo.replaceDocument(app, db, doc) { app.contentResolver.openInputStream(uri) }
+                }
+                _toasts.send("Đã thay thế PDF của \u201C${doc.title}\u201D")
+            } catch (e: Exception) {
+                _toasts.send("Không thay thế được: ${e.message ?: "lỗi không xác định"}")
+            } finally {
+                _importing.value = false
+            }
+        }
+    }
+
     fun reorderDocs(orderedIds: List<Long>) {
         viewModelScope.launch {
             db.withTransaction {
                 val dao = db.documentDao()
                 val byId = dao.getByPerson(personId).associateBy { it.id }
-                orderedIds.forEachIndexed { idx, id ->
-                    byId[id]?.let { doc ->
-                        if (doc.orderIndex != idx) {
-                            dao.update(doc.copy(orderIndex = idx))
-                        }
-                    }
+                val updated = orderedIds.mapIndexedNotNull { idx, id ->
+                    byId[id]?.takeIf { it.orderIndex != idx }?.copy(orderIndex = idx)
                 }
+                if (updated.isNotEmpty()) dao.updateAll(updated)
             }
+        }
+    }
+
+    fun moveDocStep(docId: Long, delta: Int) {
+        val current = documents.value
+        val idx = current.indexOfFirst { it.id == docId }
+        if (idx < 0) return
+        val targetIdx = (idx + delta).coerceIn(0, current.lastIndex)
+        if (targetIdx == idx) return
+        val mutable = current.toMutableList()
+        val item = mutable.removeAt(idx)
+        mutable.add(targetIdx, item)
+        reorderDocs(mutable.map { it.id })
+    }
+
+    fun sortDocs(mode: DocSortMode) {
+        val current = documents.value
+        if (current.size < 2) return
+        val sorted = when (mode) {
+            DocSortMode.TITLE_ASC -> current.sortedBy { it.title.lowercase(Locale.ROOT) }
+            DocSortMode.TITLE_DESC -> current.sortedByDescending { it.title.lowercase(Locale.ROOT) }
+            DocSortMode.NEWEST -> current.sortedByDescending { it.createdAt }
+            DocSortMode.OLDEST -> current.sortedBy { it.createdAt }
+        }
+        reorderDocs(sorted.map { it.id })
+    }
+
+    fun moveDocToPerson(doc: SqdDocument, targetPerson: Person) {
+        if (targetPerson.id == personId) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val nextOrder = db.documentDao().maxOrderIndex(targetPerson.id) + 1
+                db.documentDao().update(doc.copy(personId = targetPerson.id, orderIndex = nextOrder))
+            }
+            _toasts.send("Đã chuyển \u201C${doc.title}\u201D sang ${targetPerson.name}")
         }
     }
 
